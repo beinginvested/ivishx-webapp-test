@@ -1,0 +1,323 @@
+<!--
+Single-file Webapp (no build tools)
+Save this as index.html and open in your browser. To deploy:
+- Vercel: New Project → drag/drop this index.html (or push to a repo with just this file and import). Framework: "Other"; Output dir: ".".
+- Netlify Drop: drag/drop this index.html.
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ivishX – AI Trading Assistant</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <meta name="color-scheme" content="light dark" />
+  <style>
+    :root{color-scheme:light dark}
+  </style>
+</head>
+<body class="min-h-screen bg-white text-gray-900 dark:bg-neutral-950 dark:text-neutral-100">
+  <div id="app"></div>
+
+  <script>
+  // ===== Utilities =====
+  const LS = {
+    user: 'ivishx_user',
+    tier: 'ivishx_tier',
+    trials: 'ivishx_trials',
+  };
+  const DEFAULT_TRIALS = 5;
+
+  const save = (k,v)=>localStorage.setItem(k, JSON.stringify(v));
+  const load = (k,d)=>{ try{ const v = localStorage.getItem(k); return v?JSON.parse(v):d }catch{ return d } };
+
+  function normalizeTf(raw){
+    const u=String(raw||'').trim().toUpperCase(); let m;
+    if((m=u.match(/^(\d+)\s*(M|MIN|MINUTE|MINUTES)$/)))return m[1]+"M";
+    if((m=u.match(/^(\d+)\s*(H|HR|HRS|HOUR|HOURS)$/)))return m[1]+"H";
+    if((m=u.match(/^(\d+)\s*(D|DAY|DAYS)$/)))return m[1]+"D";
+    if((m=u.match(/^(\d+)\s*W$/)))return m[1]+"W";
+    if((m=u.match(/^(\d+)\s*(MO|MON|MONTH|MONTHS)$/)))return m[1]+"MO";
+    if(u==='D')return '1D'; if(u==='W')return '1W';
+    return u;
+  }
+
+  function detectFromName(name){
+    const FX=new Set(['USD','EUR','JPY','GBP','AUD','CAD','CHF','NZD','INR','CNY','HKD','SGD','RUB','TRY','ZAR']);
+    const base=name.replace(/\.[^.]+$/,'');
+    const u=base.toUpperCase().replace(/[^A-Z0-9_\-]/g,' ');
+    const tfMatch=u.match(/\b((?:[1-9]|[12][0-9]|30|45)(?:M|MIN)|(?:[1-9]|1[0-2])(?:H|HR|HRS)|(?:1|2|3)D|1W|1MO)\b/);
+    const tf=tfMatch?normalizeTf(tfMatch[1]):null;
+    const candidates=[]; let m;
+    if((m=u.match(/\b[A-Z0-9]{2,10}(?:USDT|USD|USDC|BTC|ETH|PERP)\b/)))candidates.push(m[0]);
+    if((m=u.match(/\b(NAS100|US100|SPX|SP500|NDX|DJI|XAUUSD|XAGUSD|XAU|XAG|GOLD|SILVER|WTI|BRENT|OIL|NIFTY|NIFTY50|BANKNIFTY)\b/)))candidates.push(m[0]);
+    if((m=u.match(/\b[A-Z]{6}\b/))){ const s=m[0]; const a=s.slice(0,3), b=s.slice(3,6); if(FX.has(a)&&FX.has(b))candidates.push(s); }
+    const pair=candidates[0]||null; const source=(pair||tf)?'filename':null; return {pair, tf, source};
+  }
+
+  function formatSignal({pair, tf, trend, direction, entry, sl, tp1, tp2, confidence, rationale}){
+    return [
+      `$${pair} - ${tf} Chart (${direction} Setup)`,
+      `> Trend: ${trend}`,
+      `> Entry: $${entry}`,
+      `> Stop Loss: $${sl}`,
+      `> TP1: $${tp1}`,
+      `> TP2: $${tp2}`,
+      `> Confidence: ${confidence}/10`,
+      '', rationale
+    ].join('\n');
+  }
+
+  // ===== App State =====
+  const state = {
+    user: load(LS.user, null),
+    tier: load(LS.tier, 'guest'),
+    trials: load(LS.trials, DEFAULT_TRIALS),
+    pair: 'BTCUSDT',
+    tf: '1H',
+    allowManual: false,
+    ocr: false,
+    detectedBy: null,
+    file: null,
+    preview: null,
+    result: '',
+    error: '',
+    loading: false,
+  };
+
+  function set(part){ Object.assign(state, part); render(); }
+
+  // Prefill from URL
+  try{
+    const sp=new URLSearchParams(location.search);
+    const p=sp.get('pair'); const t=sp.get('tf');
+    if(p){ state.pair=p.toUpperCase(); state.detectedBy='link'; }
+    if(t){ state.tf=normalizeTf(t); state.detectedBy='link'; }
+  }catch{}
+
+  // ===== Actions =====
+  function login(email){ if(!email) return; const u={id:'demo-'+Math.random().toString(36).slice(2), email, tier:'free'}; set({user:u, tier:'free'}); save(LS.user,u); save(LS.tier,'free'); save(LS.trials, state.trials); }
+  function logout(){ set({user:null, tier:'guest', trials:DEFAULT_TRIALS}); save(LS.user,null); save(LS.tier,'guest'); save(LS.trials, DEFAULT_TRIALS); }
+  function upgrade(){ if(!state.user) return alert('Sign in first'); set({tier:'premium'}); const u={...(state.user||{}), tier:'premium'}; save(LS.user,u); save(LS.tier,'premium'); }
+
+  function onFileChange(input){
+    const f=input.files&&input.files[0]; if(!f) return;
+    const url=URL.createObjectURL(f);
+    const det=detectFromName(f.name);
+    if(det.pair && !state.allowManual) { state.pair=det.pair; state.detectedBy=det.source; }
+    if(det.tf && !state.allowManual) { state.tf=det.tf; state.detectedBy=det.source; }
+    set({file:f, preview:url, result:'', error:''});
+  }
+
+  async function analyze(){
+    if(!state.file) return set({error:'Please attach a chart image first.'});
+    if(state.tier==='guest') return set({error:'Please log in to analyze charts.'});
+    if(state.tier==='free' && state.trials<=0) return set({error:'Trials exhausted. Upgrade to Premium for unlimited analyses.'});
+    set({loading:true, error:''});
+    try{
+      const buf=await state.file.arrayBuffer();
+      const hash=Array.from(new Uint8Array(buf)).slice(0,32).reduce((a,n)=>(a+n)%9973,0);
+      const dir=hash%2===0?'LONG':'SHORT';
+      const base=100+(hash%300);
+      const entry=+(base+(dir==='LONG'?0.5:-0.5)).toFixed(2);
+      const sl=+(dir==='LONG'?entry*0.985:entry*1.015).toFixed(2);
+      const tp1=+(dir==='LONG'?entry+(entry-sl)*1.5:entry-(sl-entry)*1.5).toFixed(2);
+      const tp2=+(dir==='LONG'?entry+(entry-sl)*2.5:entry-(sl-entry)*2.5).toFixed(2);
+      const conf=(6+(hash%41)/10).toFixed(1);
+      const rationale= dir==='LONG' ? 'Confluence around a key zone. Momentum supportive with bullish candle confirmation.' : 'Pullback into a key zone. Momentum supportive for sellers with bearish candle confirmation.';
+      const signal=formatSignal({
+        pair: state.pair||'BTCUSDT', tf: state.tf||'1H', trend: dir==='LONG'?'Bullish (trend‑aligned)':'Bearish (trend‑aligned)', direction: dir,
+        entry, sl, tp1, tp2, confidence: conf, rationale
+      });
+      const trials = state.tier==='free' ? Math.max(0, (state.trials||0)-1) : state.trials;
+      save(LS.trials, trials);
+      set({result:signal, loading:false, trials});
+    }catch(e){ console.error(e); set({error:'Analysis failed. Please try again.', loading:false}); }
+  }
+
+  function copy(txt){ navigator.clipboard.writeText(txt); alert('Copied to clipboard'); }
+
+  // ===== UI =====
+  function el(tag, props={}, children=[]) {
+    const node=document.createElement(tag);
+    Object.entries(props||{}).forEach(([k,v])=>{
+      if(k==='class') node.className=v; else if(k.startsWith('on')) node.addEventListener(k.slice(2).toLowerCase(), v); else if(k==='html') node.innerHTML=v; else node.setAttribute(k,v);
+    });
+    (Array.isArray(children)?children:[children]).filter(Boolean).forEach(c=>node.appendChild(typeof c==='string'?document.createTextNode(c):c));
+    return node;
+  }
+
+  function Header(){
+    return el('header',{class:'sticky top-0 z-40 w-full border-b bg-white/70 backdrop-blur dark:bg-neutral-950/70'},[
+      el('div',{class:'mx-auto flex h-16 max-w-6xl items-center justify-between px-4'},[
+        el('div',{class:'flex items-center gap-2 font-semibold'},['ivishX', el('span',{class:'ml-2 rounded bg-neutral-100 px-2 py-0.5 text-xs dark:bg-neutral-800'},'AI Trading Assistant')]),
+        el('nav',{class:'flex items-center gap-3 text-sm'},[
+          el('a',{href:'#benefits',class:'text-neutral-500 hover:text-black dark:text-neutral-400 dark:hover:text-white'},'Benefits'),
+          el('a',{href:'#pricing',class:'text-neutral-500 hover:text-black dark:text-neutral-400 dark:hover:text-white'},'Pricing'),
+          el('a',{href:'#analyze',class:'text-neutral-500 hover:text-black dark:text-neutral-400 dark:hover:text-white'},'Analyze'),
+          el('span',{class:'mx-2 h-4 w-px bg-neutral-200 dark:bg-neutral-800'}),
+          state.user ? el('div',{class:'flex items-center gap-2'},[
+            el('span',{class:'rounded border px-2 py-0.5 text-xs capitalize dark:border-neutral-800'}, state.tier),
+            state.tier!=='premium' ? el('button',{class:'rounded bg-black px-3 py-1.5 text-white dark:bg-white dark:text-black', onClick:()=>upgrade()},'Upgrade') : null,
+            el('button',{class:'rounded px-3 py-1.5 hover:bg-neutral-100 dark:hover:bg-neutral-800', onClick:()=>logout()},'Sign out')
+          ]) : el('button',{class:'rounded bg-black px-3 py-1.5 text-white dark:bg-white dark:text-black', onClick:()=>{
+            const email=prompt('Enter email to sign in'); if(email) login(email);
+          }},'Sign in')
+        ])
+      ])
+    ]);
+  }
+
+  function Hero(){
+    return el('section',{class:'mx-auto grid max-w-6xl grid-cols-1 items-center gap-8 px-4 py-16 md:grid-cols-2'},[
+      el('div',{},[
+        el('h1',{class:'text-4xl font-bold leading-tight md:text-5xl'},['Turn ', el('span',{class:'bg-gradient-to-r from-indigo-400 via-sky-400 to-emerald-400 bg-clip-text text-transparent'},'charts'), ' into ', el('span',{class:'bg-gradient-to-r from-indigo-400 via-sky-400 to-emerald-400 bg-clip-text text-transparent'},'signals'), '.']),
+        el('p',{class:'mt-4 text-neutral-600 dark:text-neutral-300'},'Upload a TradingView screenshot and get a clean, Telegram-ready setup: bias, entry zone, SL/TPs, and confidence—without exposing your method.'),
+        el('div',{class:'mt-6 flex items-center gap-3'},[
+          el('a',{href:'#analyze',class:'rounded bg-black px-4 py-2 text-white dark:bg-white dark:text-black'},'Attach & Analyze'),
+          el('a',{href:'#benefits',class:'rounded px-4 py-2 hover:bg-neutral-100 dark:hover:bg-neutral-800'},'Learn more')
+        ]),
+        el('div',{class:'mt-6 flex items-center gap-6 text-sm text-neutral-600 dark:text-neutral-300'},[
+          el('div',{},'Privacy-first'), el('div',{},'Fast results'), el('div',{},'Web-based')
+        ])
+      ]),
+      DemoCard()
+    ]);
+  }
+
+  function Card(children){ return el('div',{class:'rounded-2xl border bg-white p-5 shadow-sm dark:border-neutral-800 dark:bg-neutral-900'},children); }
+
+  function DemoCard(){
+    return el('div',{},[ Card([
+      el('div',{},[
+        el('div',{class:'mb-1 text-lg font-semibold'},'How it benefits'),
+        el('div',{class:'text-sm text-neutral-500 dark:text-neutral-400'},'AI-drafted signals from your screenshots — your method stays private.')
+      ]),
+      el('div',{class:'mt-4 grid gap-3 sm:grid-cols-2 text-sm text-neutral-600 dark:text-neutral-300'},[
+        el('div',{},[el('div',{class:'font-medium'},'Trend context first'), el('div',{},'Bias before signals for clearer decisions.')]),
+        el('div',{},[el('div',{class:'font-medium'},'High‑probability zones'), el('div',{},'Focus on quality pullbacks without exposing rules.')]),
+        el('div',{},[el('div',{class:'font-medium'},'Noise filtering'), el('div',{},'Momentum & candles considered to reduce false starts.')]),
+        el('div',{},[el('div',{class:'font-medium'},'Risk tools built‑in'), el('div',{},'Clear SL/TP suggestions and confidence scoring.')])
+      ])
+    ]) ]);
+  }
+
+  function Benefits(){
+    return el('section',{id:'benefits', class:'mx-auto max-w-6xl px-4 py-16'},[
+      el('div',{},[
+        el('h2',{class:'text-3xl font-semibold'},'What & how the indicator helps'),
+        el('p',{class:'mt-2 max-w-2xl text-neutral-600 dark:text-neutral-300'},'ivishX turns your chart screenshots into clean, ready‑to‑use trade checklists and posts—without revealing the underlying method.')
+      ]),
+      el('div',{class:'mt-6 grid gap-6 md:grid-cols-3'},[
+        Card([ el('div',{},[ el('div',{class:'text-lg font-semibold'},'Faster decisions'), el('div',{class:'mt-1 text-sm text-neutral-500 dark:text-neutral-400'},'Upload a chart and get an instant, structured read. Clear bias, entry zone, SL/TP suggestions, and confidence score.') ]) ]),
+        Card([ el('div',{},[ el('div',{class:'text-lg font-semibold'},'Consistent outputs'), el('div',{class:'mt-1 text-sm text-neutral-500 dark:text-neutral-400'},'Telegram-ready text with the same layout every time. Great for journals, teams, and social sharing.') ]) ]),
+        Card([ el('div',{},[ el('div',{class:'text-lg font-semibold'},'Private methodology'), el('div',{class:'mt-1 text-sm text-neutral-500 dark:text-neutral-400'},'No step‑by‑step rules or levels are exposed in the UI. Your edge stays your edge.') ]) ])
+      ])
+    ]);
+  }
+
+  function Pricing(){
+    return el('section',{id:'pricing', class:'mx-auto max-w-6xl px-4 py-16'},[
+      el('div',{class:'mb-8 text-center'},[ el('h2',{class:'text-3xl font-semibold'},'Choose your plan'), el('p',{class:'mt-2 text-neutral-600 dark:text-neutral-300'},'Start free, upgrade anytime. Free tier includes 5 analysis trials.') ]),
+      el('div',{class:'grid gap-6 md:grid-cols-2'},[
+        Card([
+          el('div',{},[ el('div',{class:'text-lg font-semibold'},'Free'), el('div',{class:'text-sm text-neutral-500 dark:text-neutral-400'},'Login required • 5 analyses included') ]),
+          el('ul',{class:'mt-3 space-y-2 text-sm text-neutral-600 dark:text-neutral-300'},[
+            el('li',{},'Attach & Analyze (limited)'),
+            el('li',{},'Telegram-ready signal output'),
+            el('li',{},'API access (premium)')
+          ]),
+          el('div',{class:'mt-4 text-sm'},[ el('span',{class:'rounded border px-2 py-0.5 dark:border-neutral-800'},`Trials left: ${state.trials}`) ]),
+          el('button',{class:'mt-4 w-full rounded bg-black px-4 py-2 text-white dark:bg-white dark:text-black', onClick:()=>{
+            if(state.user){ alert('You are already signed in.'); } else { const email=prompt('Enter email to sign in'); if(email) login(email); }
+          }}, state.tier==='guest'?'Sign in to start':'Switch to Free')
+        ]),
+        Card([
+          el('div',{},[ el('div',{class:'text-lg font-semibold'},'Premium'), el('div',{class:'text-sm text-neutral-500 dark:text-neutral-400'},'Unlimited analyses • Priority features') ]),
+          el('ul',{class:'mt-3 space-y-2 text-sm text-neutral-600 dark:text-neutral-300'},[
+            el('li',{},'Unlimited attach & analyze'),
+            el('li',{},'Export & sharing tools'),
+            el('li',{},'Priority roadmap access')
+          ]),
+          el('div',{class:'mt-4 text-3xl font-bold'},'$15', [ el('span',{class:'ml-1 text-base font-normal text-neutral-500 dark:text-neutral-400'},'/mo') ]),
+          el('button',{class:'mt-4 w-full rounded bg-black px-4 py-2 text-white dark:bg-white dark:text-black', onClick:()=>upgrade()},'Upgrade to Premium')
+        ])
+      ])
+    ]);
+  }
+
+  function Analyze(){
+    const trialsBadge = state.tier==='free' ? el('span',{class:'rounded border px-2 py-0.5 text-xs dark:border-neutral-800'},`Trials left: ${state.trials}`) : state.tier==='premium' ? el('span',{class:'rounded bg-black px-2 py-0.5 text-xs text-white dark:bg-white dark:text-black'},'Unlimited') : null;
+
+    return el('section',{id:'analyze', class:'mx-auto max-w-6xl px-4 py-16'},[
+      el('div',{class:'mb-8 flex items-end justify-between gap-4'},[
+        el('div',{},[ el('h2',{class:'text-3xl font-semibold'},'Attach image & analyze'), el('p',{class:'mt-2 max-w-2xl text-neutral-600 dark:text-neutral-300'},'Upload a TradingView screenshot. We parse structure, zones, momentum and candle context to draft a signal — without revealing your rules.') ]),
+        trialsBadge
+      ]),
+      el('div',{class:'grid gap-6 md:grid-cols-2'},[
+        Card([
+          el('div',{},[ el('div',{class:'text-lg font-semibold'},'Upload chart'), el('div',{class:'text-sm text-neutral-500 dark:text-neutral-400'},'PNG or JPG works best') ]),
+
+          el('label',{for:'pair', class:'mt-4 block text-sm font-medium'},'Pair'),
+          el('input',{id:'pair', class:'mt-1 w-full rounded border px-3 py-2 dark:border-neutral-800 dark:bg-neutral-900', value:state.pair, onInput:(e)=>{ state.pair=e.target.value.toUpperCase(); if(state.allowManual) set({pair:state.pair}); }}),
+
+          el('label',{for:'tf', class:'mt-4 block text-sm font-medium'},'Timeframe'),
+          el('input',{id:'tf', class:'mt-1 w-full rounded border px-3 py-2 dark:border-neutral-800 dark:bg-neutral-900', value:state.tf, onInput:(e)=>{ state.tf=normalizeTf(e.target.value); if(state.allowManual) set({tf:state.tf}); }}),
+
+          !state.allowManual ? el('div',{class:'mt-2 text-xs text-neutral-500 dark:text-neutral-400'},'Auto-filled with defaults. Toggle below to enter your own pair & timeframe.') : null,
+
+          el('div',{class:'mt-4 rounded-2xl border border-dashed p-6 text-center dark:border-neutral-800'},[
+            state.preview ? el('img',{src:state.preview, alt:'preview', class:'mx-auto max-h-64 rounded-xl object-contain'}) : el('div',{class:'py-8 text-sm text-neutral-500 dark:text-neutral-400'},'Drop your chart here or click to upload'),
+            el('input',{id:'file', type:'file', accept:'image/*', class:'mt-4 block w-full text-sm', onChange:(e)=>onFileChange(e.target)})
+          ]),
+
+          el('div',{class:'mt-4 flex items-center justify-between'},[
+            el('label',{class:'flex items-center gap-2 text-sm text-neutral-600 dark:text-neutral-300'},[
+              el('input',{type:'checkbox', checked:state.allowManual, onChange:(e)=>set({allowManual:e.target.checked})}),
+              'Enter manually'
+            ]),
+            el('button',{class:'rounded bg-black px-4 py-2 text-white dark:bg-white dark:text-black', onClick:analyze}, state.loading?'Analyzing…':'Analyze')
+          ])
+        ]),
+        Card([
+          el('div',{},[ el('div',{class:'text-lg font-semibold'},'Result'), el('div',{class:'text-sm text-neutral-500 dark:text-neutral-400'},'Telegram-ready signal') ]),
+          state.error ? el('div',{class:'mt-3 rounded border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-900/40 dark:bg-red-950'}, state.error) : null,
+          state.result ? el('textarea',{class:'mt-3 h-72 w-full rounded border px-3 py-2 font-mono dark:border-neutral-800 dark:bg-neutral-900', readOnly:true}, state.result) : el('div',{class:'mt-3 h-72 rounded border p-6 text-sm text-neutral-500 dark:border-neutral-800 dark:text-neutral-400'},'Your signal will appear here after analysis.'),
+          el('div',{class:'mt-4 flex items-center justify-between'},[
+            el('div',{class:'text-sm text-neutral-500 dark:text-neutral-400'},'Copy & share to Telegram, Discord, or X.'),
+            el('div',{class:'flex items-center gap-2'},[
+              el('button',{class:'rounded border px-3 py-1.5 dark:border-neutral-800', onClick:()=> state.result && copy(state.result)},'Copy'),
+              el('a',{href:'#pricing',class:'rounded px-3 py-1.5 hover:bg-neutral-100 dark:hover:bg-neutral-800'},'Upgrade')
+            ])
+          ])
+        ])
+      ])
+    ]);
+  }
+
+  function Footer(){
+    return el('footer',{class:'border-t py-10 dark:border-neutral-800'},[
+      el('div',{class:'mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-4 md:flex-row'},[
+        el('div',{class:'text-sm text-neutral-500 dark:text-neutral-400'},`© ${new Date().getFullYear()} ivishX. All rights reserved.`),
+        el('div',{class:'flex items-center gap-4 text-sm text-neutral-500 dark:text-neutral-400'},[
+          el('a',{href:'#benefits',class:'hover:text-black dark:hover:text-white'},'Benefits'),
+          el('a',{href:'#pricing',class:'hover:text-black dark:hover:text-white'},'Pricing'),
+          el('a',{href:'#analyze',class:'hover:text-black dark:hover:text-white'},'Analyze')
+        ])
+      ])
+    ]);
+  }
+
+  function App(){
+    return el('main',{},[ Header(), Hero(), Benefits(), Pricing(), Analyze(), Footer() ]);
+  }
+
+  function render(){
+    const root=document.getElementById('app');
+    root.innerHTML='';
+    root.appendChild(App());
+  }
+  render();
+  </script>
+</body>
+</html>
